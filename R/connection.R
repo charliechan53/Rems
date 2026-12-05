@@ -191,7 +191,7 @@ build_uri <-
   }
 
 # Parse a JSON response the same way httr::content() does (lists of lists), or with
-# simplify = TRUE turn arrays into vectors/matrices, which is much faster for row data.
+# simplify = TRUE turn arrays into vectors/matrices for callers that expect them.
 parse_json <-
   function(r, simplify = FALSE)
   {
@@ -270,14 +270,15 @@ request <-
 # arguments of request(): rtype, uri_keys, uri_args, and optionally body (sent as a
 # query string) or jsondata. Returns, in order, a list of list(status, text) where a
 # network failure has status NA and the error message as text. Requests rejected
-# with 401 are sent once more after refreshing the token.
+# with 401 are sent once more after refreshing the token. Callers can pass the
+# same pool across batches to reuse connections.
 request_parallel <-
-  function(conn, reqs, max_concurrent = 4, on_done = NULL)
+  function(conn, reqs, max_concurrent = 4, on_done = NULL,
+           pool = curl::new_pool(total_con = max_concurrent, host_con = max_concurrent))
   {
     out     <- vector("list", length(reqs))
     pending <- seq_along(reqs)
     for (attempt in 1:2) {
-      pool <- curl::new_pool(total_con = max_concurrent, host_con = max_concurrent)
       opts <- c(conn_config(conn)$options, list(accept_encoding = "gzip"))
       hdrs <- as.list(auth_headers(conn))
       for (i in pending) {

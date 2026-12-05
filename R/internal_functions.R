@@ -59,17 +59,39 @@ translate_expr <-
 #     return(qry)
 #   }
 
+# Keep native values in separate columns so a text field cannot coerce numeric
+# values in the same row. Display-format replies still use the JSON row matrix.
+flight_page_columns <-
+  function(rows, column_count)
+  {
+    if (is.matrix(rows)) {
+      if (ncol(rows) != column_count) stop("EMS row width does not match the query header.")
+      return(lapply(seq_len(column_count), function(i) rows[, i]))
+    }
+    if (!is.list(rows) || any(lengths(rows) != column_count)) {
+      stop("EMS row width does not match the query header.")
+    }
+    if (length(rows) == 0L) return(rep(list(logical()), column_count))
+
+    cells <- unlist(rows, recursive = FALSE, use.names = FALSE)
+    cells[lengths(cells) == 0L] <- NA
+    cells <- matrix(cells, nrow = column_count)
+    lapply(seq_len(column_count), function(i) {
+      values <- unlist(cells[i, ], use.names = FALSE)
+      if (length(values) != length(rows)) stop("EMS returned a non-scalar field value.")
+      values
+    })
+  }
+
 to_dataframe <-
-  function(qry, raw_out)
+  function(qry, header, columns)
   {
     cat("Raw JSON output to R dataframe...\n")
-    colname <- sapply(raw_out$header, function(h) h$name)
+    colname <- vapply(header, function(h) h$name, character(1))
     coltype <- sapply(qry$columns, function(c) c$type)
     col_id  <- sapply(qry$columns, function(c) c$id)
 
-    # raw_out$rows is the row matrix produced by parse_json(..., simplify = TRUE),
-    # with nulls as NA. Each column will need to be converted to a right type.
-    df <- data.frame(raw_out$rows, stringsAsFactors = F)
+    df <- as.data.frame(columns, optional = TRUE, stringsAsFactors = FALSE)
     names(df) <- colname
 
     if ( qry$queryset$format == 'display') {
@@ -90,6 +112,8 @@ to_dataframe <-
         df[ , i] <- unname(k_map[keys])
       } else if ( coltype[i] == "boolean") {
         df[ , i] <- as_boolean(df[ , i])
+      } else if ( coltype[i] == "string") {
+        df[ , i] <- as.character(df[ , i])
       }
     }
 

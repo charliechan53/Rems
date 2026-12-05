@@ -14,6 +14,23 @@ Dependency: httr, jsonlite, RSQLite, DBI
 
 
 ## Installation
+
+### Updating an existing Rems 0.3.0 installation
+
+In a fresh session of the same R version and library your scripts use, install the new tarball once.
+
+```r
+install.packages("path/to/Rems_0.3.1.tar.gz", repos = NULL, type = "source")
+library(Rems)
+packageVersion("Rems")
+```
+
+The usual query calls work with 0.3.1. Update scripts that install from a hard-coded tarball path to use `Rems_0.3.1.tar.gz`. Scripts that load the installed package with `library(Rems)` use the updated copy at their next start. If a scheduled job uses a different R executable or library, install there too.
+
+Rems declares R 4.0.0 or newer. On R 4.0.2, keep the working dependency versions from 0.3.0, including RSQLite 3.53.2 or newer and an R-4.0-compatible dplyr such as 1.1.4. Current dplyr releases require R 4.1 or newer. On older Windows installations, missing compiled dependencies may need source builds with the matching Rtools.
+
+### Installing the historical v0.2 branch
+
 ```r
 install.packages("devtools")
 devtools::install_git("https://github.com/ge-flight-analytics/Rems.git", branch = "v0.2")
@@ -375,11 +392,19 @@ EMS API supports two different query executions which are regular and async quer
 
 The `run()` method takes care of the repeated async request for a query whose returning data is expected to be large.
 
-The batch data size for the async request is set 25,000 rows as default (which is the maximum). If you want to change this size,
+The default and maximum async page size is 25,000 rows. Keep this size to minimize requests, or use a smaller page when individual responses are too large.
 ```r
 # Set the batch size as 20,000 rows per request
-df <- query.run(qry, n_row = 20000)
+df <- run(qry, n_row = 20000)
 ```
+
+Async queries read one page at a time by default. If your EMS server supports concurrent reads of the same query, start with two pages at a time. Compare results and elapsed time with the sequential run before increasing concurrency.
+
+```r
+df <- run(qry, max_concurrent = 2)
+```
+
+If an async download stops early, Rems warns and returns the rows received so far.
 
 ## Querying Time-Series Data
 You can query data of time-series parameters with respect to individual flight records. Below is a simple example code that sends a flight query first in order to retrieve a set of flights and then sends of queries to get some of the time-series parameters for each of these flights.

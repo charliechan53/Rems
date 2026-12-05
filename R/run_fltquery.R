@@ -34,9 +34,10 @@ simple_run.FltQuery <-
     if ( output == "raw" ) {
       return(httr::content(r))
     }
-    else if ( output == "dataframe" ) {
-      return(to_dataframe(qry, parse_json(r, simplify = TRUE)))
-    }
+    httr::stop_for_status(r)
+    res <- parse_json(r, simplify = identical(qry$queryset$format, "display"))
+    columns <- flight_page_columns(res$rows, length(res$header))
+    to_dataframe(qry, res$header, columns)
   }
 
 #' @export
@@ -48,6 +49,19 @@ async_run <- function(qry, ...) UseMethod("async_run", qry)
 async_run.FltQuery <-
   function(qry, n_row = 25000, max_concurrent = 1)
   {
+    stopifnot(is.numeric(n_row), length(n_row) == 1L, is.finite(n_row),
+              n_row > 0, n_row == floor(n_row),
+              is.numeric(max_concurrent), length(max_concurrent) == 1L, is.finite(max_concurrent),
+              max_concurrent > 0, max_concurrent == floor(max_concurrent))
+
+    top <- qry$queryset$top
+    limit <- if (is.numeric(top) && length(top) == 1L && is.finite(top) && top > 0 &&
+                 top == floor(top)) top else Inf
+    display <- identical(qry$queryset$format, "display")
+    pool <- if (max_concurrent > 1L) {
+      curl::new_pool(total_con = max_concurrent, host_con = max_concurrent)
+    }
+
     open_async_query <- function() {
       cat('Sending and opening an async-query to EMS ...\n')
       r <- request(qry$connection, rtype = "POST",
@@ -64,82 +78,119 @@ async_run.FltQuery <-
       res
     }
 
-    page_request <- function(ctr) {
+    page_size <- function(offset) min(n_row, limit - offset)
+
+    page_request <- function(offset) {
       list(rtype    = "GET",
            uri_keys = c('database', 'get_asyncq'),
            uri_args = c(qry$ems_id,
                         qry$flight$db_id,
                         async_q$id,
-                        formatC(n_row*(ctr-1), format="d"),
-                        formatC(n_row*ctr-1, format="d")))
+                        sprintf("%.0f", offset),
+                        sprintf("%.0f", offset + page_size(offset) - 1)))
     }
 
-    read_pages <- function(ctrs) {
-      if (length(ctrs) == 1) {
-        rq <- page_request(ctrs)
-        r  <- request(qry$connection, rtype = rq$rtype, uri_keys = rq$uri_keys, uri_args = rq$uri_args)
-        return(list(parse_json(r, simplify = TRUE)))
-      }
-      resps <- request_parallel(qry$connection, lapply(ctrs, page_request), max_concurrent)
-      lapply(resps, function(x) {
-        if (is.na(x$status)) stop(x$text)
-        parse_json(x$text, simplify = TRUE)
-      })
+    read_page <- function(offset) {
+      rq <- page_request(offset)
+      tryCatch({
+        r <- request(qry$connection, rtype = rq$rtype, uri_keys = rq$uri_keys, uri_args = rq$uri_args)
+        list(status = httr::status_code(r), text = httr::content(r, as = "text", encoding = "UTF-8"))
+      }, error = function(e) list(status = NA_integer_, text = conditionMessage(e)))
     }
 
-    # Open async-query
+    decode_page <- function(response) {
+      tryCatch({
+        status <- response$status
+        if (is.na(status)) stop(response$text)
+        if (status %in% c(404L, 410L)) return(NULL)
+        if (status < 200L || status >= 300L) {
+          stop(sprintf("EMS page read returned HTTP %d.", status))
+        }
+        res <- parse_json(response$text, simplify = display)
+        rows <- res[["rows"]]
+        # EMS can also signal an expired query with a reply missing the rows field.
+        if (is.null(rows)) return(NULL)
+        list(n_rows = NROW(rows), columns = flight_page_columns(rows, length(header)))
+      }, error = identity)
+    }
+
     async_q <- open_async_query()
+    header <- async_q$header
+    query_ids <- async_q$id
+    on.exit({
+      for (id in unique(query_ids)) {
+        tryCatch({
+          r <- request(qry$connection, rtype = "DELETE",
+                       uri_keys = c('database', 'close_asyncq'),
+                       uri_args = c(qry$ems_id, qry$flight$db_id, id))
+          httr::stop_for_status(r)
+          cat(sprintf("Async query connection (query ID: %s) deleted.\n", id))
+        }, error = function(e) {
+          cat(sprintf("Couldn't delete the async query (query ID: %s). %s\n", id, conditionMessage(e)))
+        })
+      }
+    }, add = TRUE)
 
-    ctr   <- 1
     pages <- list()
     n_received <- 0
     tryCatch({
-      repeat {
-        ctrs <- ctr:(ctr + max_concurrent - 1)
-        cat(sprintf("=== Async call: %s === \n", paste(unique(c(min(ctrs), max(ctrs))), collapse = "-")))
-        # Mini batch async call. Sometimes the issued query ID gets expired.
-        # In that case, try up to three times until getting a new query ID.
-        for (i in 1:3) {
-          resps <- read_pages(ctrs)
-          if (all(vapply(resps, function(x) !is.null(x$rows), logical(1)))) break
-          # Reopen the query if not returning data
-          async_q <- open_async_query()
+      while (n_received < limit) {
+        batch_size <- min(max_concurrent, ceiling((limit - n_received) / n_row))
+        offsets <- n_received + n_row * (seq_len(batch_size) - 1)
+        page_numbers <- offsets / n_row + 1
+        cat(sprintf("=== Async call: %s === \n", paste(unique(base::range(page_numbers)), collapse = "-")))
+        if (is.null(pool)) {
+          responses <- list(read_page(offsets[1L]))
+        } else {
+          responses <- request_parallel(qry$connection, lapply(offsets, page_request),
+                                        max_concurrent, pool = pool)
         }
+
         finished <- FALSE
-        for (resp in resps) {
-          nr <- NROW(resp$rows)
-          if (nr > 0) {
-            pages[[length(pages) + 1]] <- resp$rows
-            n_received <- n_received + nr
+        for (i in seq_along(offsets)) {
+          offset <- offsets[i]
+          response <- responses[[i]]
+          page <- decode_page(response)
+          # A single-page retry uses the normal GET backoff for transient failures.
+          if (!is.null(pool) && inherits(page, "error") &&
+              (is.na(response$status) || response$status == 429L || response$status >= 500L ||
+               (response$status >= 200L && response$status < 300L))) {
+            page <- decode_page(read_page(offset))
           }
-          if (nr < n_row) {
-            finished <- TRUE
-            break
+          reopened <- is.null(page)
+          for (attempt in 1:2) {
+            if (!is.null(page)) break
+            async_q <- open_async_query()
+            query_ids <- c(query_ids, async_q$id)
+            if (!identical(async_q$header, header)) stop("The reopened EMS query returned a different header.")
+            page <- decode_page(read_page(offset))
           }
+          if (is.null(page)) stop(sprintf("EMS did not return rows for offset %.0f.", offset))
+          if (inherits(page, "error")) stop(sprintf("Offset %.0f: %s", offset, conditionMessage(page)))
+          if (page$n_rows > page_size(offset)) stop("EMS returned more rows than requested in a page.")
+          if (page$n_rows > 0L) {
+            pages[[length(pages) + 1L]] <- page$columns
+            n_received <- n_received + page$n_rows
+          }
+          finished <- page$n_rows < page_size(offset)
+          # Later responses in this batch belong to the previous query ID.
+          if (finished || reopened) break
         }
         cat(sprintf("Received up to  %d rows.\n", n_received))
         if (finished) break
-        ctr <- ctr + max_concurrent
       }
     }, error = function(e) {
       warning(sprintf("Async query stopped early (%s). The result only has the %d rows received so far.",
                       conditionMessage(e), n_received), call. = FALSE)
     })
-    tryCatch({
-      r <- request(qry$connection, rtype = "DELETE",
-                   uri_keys = c('database', 'close_asyncq'),
-                   uri_args = c(qry$ems_id, qry$flight$db_id, async_q$id))
-      cat(sprintf("Async query connection (query ID: %s) deleted.\n", async_q$id))
-    }, error = function(e) {
-      cat(sprintf("Couldn't delete the async query (query ID: %s). Probably it was already expired.\n", async_q$id))
-    })
-
     if (length(pages) == 0) {
       cat("Done.\n")
       return(data.frame(stringsAsFactors = F))
     }
-    # Combine all pages once and convert types once, instead of per page.
-    df <- to_dataframe(qry, list(header = async_q$header, rows = do.call(rbind, pages)))
+    columns <- lapply(seq_along(header), function(i) {
+      unlist(lapply(pages, `[[`, i), use.names = FALSE)
+    })
+    df <- to_dataframe(qry, header, columns)
     cat("Done.\n")
     df
   }

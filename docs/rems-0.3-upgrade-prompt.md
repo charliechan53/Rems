@@ -5,7 +5,7 @@ This file has two parts:
 1. **[Prompt](#part-1--prompt-for-the-ai-assistant)**: paste it into an AI coding assistant (Claude, Copilot Chat, etc.) together with one script that uses Rems. The assistant upgrades the script and tells you what to check.
 2. **[Guideline](#part-2--guideline-for-people-doing-the-upgrade)**: the rollout steps, how to check the result, and fixes for common errors.
 
-**Upgrade R before Rems.** Rems 0.3.0 needs **R 4.5 or newer** on Windows; **R 4.6.x is recommended**. On older R the install helper stops with a clear message.
+If you already run Rems 0.3.0, see [the 0.3.1 update instructions](../README.md#updating-an-existing-rems-030-installation). For a fresh Windows installation, R 4.6.x is recommended so CRAN binaries are available. The Rems package declares R 4.0.0 or newer. Older R installations need compatible dependency versions and may require building them from source.
 
 ---
 
@@ -34,7 +34,7 @@ The calling style is unchanged: `connect()`, `flt_query()`, `set_database()`, `s
 | `run_multiflts()` | One flight at a time | Flights fetched in parallel; `max_concurrent = 4` by default. Output order unchanged |
 | `run()` / `async_run()` | Sequential pages | Still sequential by default; optional `max_concurrent` for parallel page reads |
 | Metadata cache with no `data_file` | Written into the package install folder | Written to the user cache folder (`tools::R_user_dir("Rems", "cache")`) |
-| Requirements | R ≥ 3.2.3, old httr/RSQLite | R ≥ 4.5 on Windows, RSQLite ≥ 3.53.2 (patched SQLite), httr ≥ 1.4.7, curl, jsonlite, dplyr, stringdist |
+| Requirements | R ≥ 3.2.3, old httr/RSQLite | R ≥ 4.0, RSQLite ≥ 3.53.2, httr ≥ 1.4.7, curl, jsonlite, dplyr, stringdist |
 | Tarball | `Rems_0.2.0.tar.gz` | `Rems_0.3.0.tar.gz` (same folder on P:) |
 
 ### Step 1 – Find every Rems touch point
@@ -60,10 +60,6 @@ url <- "P:/Trial_Run/Charlie/R/Package/Rems_0.3.0.tar.gz"
 # Install or upgrade Rems and anything it needs that is missing or too old.
 # The requirements are read from the tarball itself, so this keeps working when they change.
 install_rems <- function(tarball, repos = "https://cloud.r-project.org") {
-  if (.Platform$OS.type == "windows" && getRversion() < "4.5.0") {
-    stop("Rems 0.3.0 needs R 4.5 or newer on Windows (CRAN only builds the patched RSQLite for R >= 4.5). ",
-         "This machine has R ", getRversion(), ". Please upgrade R.")
-  }
   exdir <- tempfile()
   untar(tarball, files = "Rems/DESCRIPTION", exdir = exdir)
   desc <- read.dcf(file.path(exdir, "Rems", "DESCRIPTION"))
@@ -72,6 +68,10 @@ install_rems <- function(tarball, repos = "https://cloud.r-project.org") {
   reqs <- reqs[nzchar(reqs)]
   pkgs <- trimws(sub("\\(.*", "", reqs))
   mins <- ifelse(grepl(">=", reqs), trimws(sub(".*>=\\s*([^)]+)\\).*", "\\1", reqs)), NA)
+  min_r <- mins[pkgs == "R"][1L]
+  if (!is.na(min_r) && getRversion() < min_r) {
+    stop("This Rems tarball requires R ", min_r, " or newer. This session runs R ", getRversion(), ".")
+  }
   base <- rownames(installed.packages(priority = "base"))
 
   missing_or_old <- function() {
@@ -184,9 +184,9 @@ Don't invent EMS field names, servers or file paths. If something is ambiguous, 
 Run this on each machine after upgrading:
 
 ```r
-R.version.string                  # expect R 4.6.x (4.5.x is the minimum)
+R.version.string                  # confirm the R version used by the script
 packageVersion("Rems")            # expect 0.3.0
-RSQLite::rsqliteVersion()         # bundled SQLite, expect >= 3.53.2
+packageVersion("RSQLite")          # expect RSQLite package version >= 3.53.2
 curl::curl_version()$version      # bundled libcurl; newer is better
 ```
 
@@ -211,9 +211,9 @@ Do this once per script before scheduling it.
 
 | Message | Cause | Fix |
 |---|---|---|
-| `Rems 0.3.0 needs R 4.5 or newer on Windows` | Old R | Install R 4.6.x |
-| `Could not install a new enough version of: RSQLite ...` | R too old for the patched RSQLite | Install R 4.6.x |
-| `package 'RSQLite' 2.x was found, but >= 3.53.2 is required` / `lazy loading failed` | Rems installed without the helper on old R | Use the install helper on R ≥ 4.5 |
+| `Rems 0.3.0 needs R 4.5 or newer on Windows` | An older copy of the install helper has a Windows version check | Use the updated helper above |
+| `Could not install a new enough version of: RSQLite ...` | A suitable RSQLite package was unavailable from the configured repository | Use a compatible source build or move the job to a current R with CRAN binaries |
+| `package 'RSQLite' 2.x was found, but >= 3.53.2 is required` / `lazy loading failed` | The active R library has an older RSQLite | Install RSQLite >= 3.53.2 into the library the job uses |
 | `SSL certificate problem: unable to get local issuer certificate` | Corporate network re-signs HTTPS | Ask IT for the corporate CA file (PEM) and use `connect(..., cainfo = "C:/path/ca.pem")`. Don't turn off verification |
 | `Credentials for this connection are not available in this R session` | `conn` was loaded from a saved file | Call `connect()` again |
 | `Timeout was reached ... Operation too slow` | No data from the server for 5 minutes | Check the network/VPN. If EMS is just slow to start sending a large result, raise the limit with `connect(..., stall_timeout = 900)` |
@@ -227,6 +227,6 @@ Do this once per script before scheduling it.
 - Never turn off TLS verification (`ssl_verifypeer = 0`).
 - Don't keep passwords in scripts. Read them at runtime and `rm()` them after `connect()`; prefer `keyring`.
 - Don't save connection objects to disk.
-- Always use the install helper; don't install Rems from the tarball directly.
+- Check dependencies before installing Rems. The helper above checks them for a 0.3.0 installation.
 - Turn the "stopped early" warning into an error before writing output files.
 - Leave `max_concurrent` on `run()` / `async_run()` at the default (1) until it has been tested against our EMS server. `run_multiflts()` can stay at its default of 4.
